@@ -94,7 +94,7 @@ elif growth_pct < 0:
 else:
     st.sidebar.info("前年並みを想定")
 
-st.sidebar.caption("各月の「営業日あたりの売上平均」（前年実績）")
+st.sidebar.caption("各月の「営業日あたりの売上平均」（初期値: 2025年実績）")
 default_avgs = {
     1: 33199, 2: 33678, 3: 34838,
     4: 35974, 5: 36819, 6: 26304,
@@ -470,7 +470,6 @@ else:
         forecast = apply_closed_days(forecast, closed_info_for_forecast)
 
         forecast_year_df = forecast[forecast["ds"].dt.year == forecast_year].copy()
-        forecast_year_df = add_holiday_features(forecast_year_df)
 
         # Prophetが学習データに含まれない定休日等を補完：全365日を確保する
         all_year_dates = pd.DataFrame({
@@ -480,6 +479,9 @@ else:
         forecast_year_df["is_closed"] = forecast_year_df["is_closed"].fillna(1).astype(int)
         for col in ["yhat", "yhat_lower", "yhat_upper"]:
             forecast_year_df[col] = forecast_year_df[col].fillna(0)
+
+        # 祝日フラグは全365日が揃ってから付与（補完行の祝日数え漏れを防ぐ）
+        forecast_year_df = add_holiday_features(forecast_year_df)
 
         # 今年の実績データを月次補正に反映（本日以前のみ。将来入力済みデータを除外）
         actual_2026 = sales_df[
@@ -752,6 +754,7 @@ def _day_summary_text(row_data) -> str:
 
 _today_s = date.today()
 _tomorrow_s = _today_s + timedelta(days=1)
+_is_future_view = forecast_year != _today_s.year  # 予測対象が今年以外（例: 2027）
 
 def _get_row(target_date):
     mask = forecast_year_df["ds"].dt.date == target_date
@@ -903,8 +906,10 @@ def _month_summary_text() -> str:
     else:
         busy_note = ""
 
+    _month_label = f"{forecast_year}年{_cur_month}月" if _is_future_view else f"{_cur_month}月"
+    _days_label = f"営業 {remain_days}日" if _is_future_view else f"残り営業 {remain_days}日"
     lines = [
-        f"**{_cur_month}月** の見通し（残り営業 {remain_days}日）",
+        f"**{_month_label}** の見通し（{_days_label}）",
         "",
         f"1日平均：**¥{avg:,.0f}**　{vs_target}",
     ]
@@ -914,16 +919,23 @@ _col_today, _col_week, _col_month = st.columns(3)
 
 with _col_today:
     st.markdown("##### 📅 今日・明日")
-    st.markdown(_day_summary_text(_today_row))
-    st.markdown("---")
-    st.markdown(_day_summary_text(_tomorrow_row))
+    if _is_future_view:
+        st.info(f"予測対象が{forecast_year}年のため、今日・明日の表示はありません。")
+    else:
+        st.markdown(_day_summary_text(_today_row))
+        st.markdown("---")
+        st.markdown(_day_summary_text(_tomorrow_row))
 
 with _col_week:
     st.markdown("##### 📈 この1週間")
-    st.markdown(_week_summary_text())
+    if _is_future_view:
+        st.info(f"予測対象が{forecast_year}年のため、直近1週間の表示はありません。")
+    else:
+        st.markdown(_week_summary_text())
 
 with _col_month:
-    st.markdown(f"##### 🗓️ {_cur_month}月の見通し")
+    _month_head = f"{forecast_year}年{_cur_month}月の見通し" if _is_future_view else f"{_cur_month}月の見通し"
+    st.markdown(f"##### 🗓️ {_month_head}")
     st.markdown(_month_summary_text())
 
 st.markdown("---")
@@ -1055,6 +1067,8 @@ if len(_2wk_df) > 0:
         f"<table class='forecast2wk'>{_header}<tbody>{''.join(_body_rows)}</tbody></table>"
     )
     st.markdown(_html_table, unsafe_allow_html=True)
+elif _is_future_view:
+    st.info(f"予測対象が{forecast_year}年のため、直近2週間の表は表示されません（年間・月次の計画ビューをご利用ください）。")
 else:
     st.info("直近2週間のデータが見つかりません（予測年を確認してください）。")
 
@@ -1127,6 +1141,20 @@ with tab1:
             x=holidays_in_plot["ds"], y=holidays_in_plot["yhat"],
             mode="markers", name="祝日",
             marker=dict(color="red", size=8, symbol="star"),
+        ))
+
+    # 地域イベントマーカー（花火大会・秋祭り・若潮マラソン）
+    _event_names = {"花火大会", "秋祭り", "若潮マラソン"}
+    events_in_plot = holidays_df[holidays_df["holiday"].isin(_event_names)].merge(
+        plot_df[["ds", "yhat"]], on="ds", how="inner",
+    )
+    if len(events_in_plot) > 0:
+        fig.add_trace(go.Scatter(
+            x=events_in_plot["ds"], y=events_in_plot["yhat"],
+            mode="markers", name="イベント",
+            marker=dict(color="mediumpurple", size=10, symbol="diamond"),
+            text=events_in_plot["holiday"],
+            hovertemplate="%{text}<br>¥%{y:,.0f}<extra></extra>",
         ))
 
     # 月フィルター選択時はx軸範囲をその月に限定
@@ -1321,6 +1349,19 @@ with tab2:
     _prev_avg = _prev_actual.groupby(_prev_actual["ds"].dt.month)["y"].mean().reindex(range(1, 13))
     _has_prev = len(_prev_actual) > 0
 
+    # 月の途中までしかデータがない月は「月次合計」から除外（低い棒に見えて誤解を招くため）
+    # ※ 営業日平均は日割りなので部分月でもそのまま表示する
+    _incomplete_months = []
+    _prev_all = sales_df[sales_df["ds"].dt.year == base_year]
+    if len(_prev_all) > 0:
+        _prev_first, _prev_last = _prev_all["ds"].min(), _prev_all["ds"].max()
+        for _m in range(1, 13):
+            _m_start = pd.Timestamp(base_year, _m, 1)
+            _m_end = _m_start + pd.offsets.MonthEnd(0)
+            if pd.notna(_prev_total[_m]) and (_m_start < _prev_first or _m_end > _prev_last):
+                _prev_total[_m] = float("nan")
+                _incomplete_months.append(_m)
+
     # ── グラフ①：月次売上合計 ──
     st.markdown("**月次売上合計**")
     fig_monthly = go.Figure()
@@ -1350,6 +1391,9 @@ with tab2:
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     )
     st.plotly_chart(fig_monthly, use_container_width=True)
+    if _incomplete_months:
+        _im_str = "・".join(f"{m}月" for m in _incomplete_months)
+        st.caption(f"※ {base_year}年の {_im_str} は月の途中までの実績のため、月次合計グラフには表示していません（営業日平均には反映）")
 
     # 月次営業日平均をフロア適用後の値で上書き
     open_avg_by_month = (
