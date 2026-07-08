@@ -764,7 +764,7 @@ def _day_summary_text(row_data) -> str:
     return (
         f"**{date_label}{tag_str}** ─ {level}です。{weather_str}\n\n"
         f"売上目安 **¥{yhat:,.0f}**（¥{yhat_lower:,.0f}〜¥{yhat_upper:,.0f}）\n\n"
-        f"炊飯：朝イチ **{morning}合**　追加 **{add_str}**　茶漬けパック **約{packs:.0f}個**"
+        f"炊飯：朝イチ **{morning}合**　追加 **{add_str}**　茶漬けパック使用 **約{packs:.0f}個**"
         f"{advice_str}"
     )
 
@@ -1047,7 +1047,7 @@ if len(_2wk_df) > 0:
         "<th style='font-size:1.2em'>推定炊飯量</th>"
         "<th style='font-size:1.2em'>朝イチ</th>"
         "<th style='font-size:1.2em'>追加</th>"
-        "<th>茶漬け<br>パック</th>"
+        "<th>茶漬けパック<br>使用</th>"
         "</tr></thead>"
     )
     _body_rows = []
@@ -1322,7 +1322,7 @@ with tab1:
         def _rice_cols(r):
             closed = is_closed_col[r.name] == 1
             if closed:
-                return pd.Series({"推定炊飯量": "―", "朝イチの炊飯量": "―", "追加の炊飯量": "―", "茶漬けパック": "―"})
+                return pd.Series({"推定炊飯量": "―", "朝イチの炊飯量": "―", "追加の炊飯量": "―", "茶漬けパック使用": "―"})
             lo, hi = _rice_lo_hi(r["yhat"], r["yhat_lower"], r["yhat_upper"])
             est = f"{lo}合" if lo >= hi else f"{lo}合〜{hi}合"
             morning = _morning_rice(lo)
@@ -1335,10 +1335,10 @@ with tab1:
             else:
                 add_str = f"{add_lo}合〜{add_hi}合"
             packs = chazuke_servings_from_sales(r["yhat"])
-            return pd.Series({"推定炊飯量": est, "朝イチの炊飯量": f"{morning}合", "追加の炊飯量": add_str, "茶漬けパック": f"{packs:.0f}個"})
+            return pd.Series({"推定炊飯量": est, "朝イチの炊飯量": f"{morning}合", "追加の炊飯量": add_str, "茶漬けパック使用": f"{packs:.0f}個"})
 
-        display_df[["推定炊飯量", "朝イチの炊飯量", "追加の炊飯量", "茶漬けパック"]] = display_df.apply(_rice_cols, axis=1)
-        display_df = display_df[["日付", "曜日", "予測売上", "下限", "上限", "推定炊飯量", "朝イチの炊飯量", "追加の炊飯量", "茶漬けパック"]]
+        display_df[["推定炊飯量", "朝イチの炊飯量", "追加の炊飯量", "茶漬けパック使用"]] = display_df.apply(_rice_cols, axis=1)
+        display_df = display_df[["日付", "曜日", "予測売上", "下限", "上限", "推定炊飯量", "朝イチの炊飯量", "追加の炊飯量", "茶漬けパック使用"]]
         st.dataframe(display_df.set_index("日付"), use_container_width=True)
 
 
