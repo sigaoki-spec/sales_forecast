@@ -22,6 +22,8 @@ from src.model import (build_features, train_model, make_future_df, evaluate_mod
                        detect_closed_days, apply_closed_days,
                        adjust_by_manual_monthly_avg, apply_weekday_weekend_correction,
                        apply_obon_boost, apply_min_daily_floor, get_monthly_baseline_table)
+from src.rice_logic import (chazuke_servings_from_sales,
+                            fresh_go_demand_from_sales, optimal_cook_go)
 
 _logo_path = os.path.join(os.path.dirname(__file__), "assets", "fish_logo.png")
 _page_icon = PILImage.open(_logo_path) if os.path.exists(_logo_path) else "🍚"
@@ -647,9 +649,22 @@ def _morning_rice_logic(lo: int) -> int:
     else:
         return 16
 
+def _go_from_sales(sales_yen: float) -> float:
+    """売上→適正炊飯量(合・小数)。ご飯もの実需＋茶漬けパック補充分（6月実績キャリブレーション）"""
+    return optimal_cook_go(
+        fresh_go_demand_from_sales(sales_yen),
+        chazuke_servings_from_sales(sales_yen),
+        round_up=False,
+    )
+
+def _rice_lo_hi(yhat, yhat_lower, yhat_upper) -> tuple:
+    """予測売上の幅から炊飯量の下限・上限(合)を推定"""
+    lo = round(_go_from_sales((yhat + yhat_lower) / 2))
+    hi = round(_go_from_sales((yhat_lower + yhat_upper) / 2))
+    return lo, hi
+
 def _rice_summary(yhat, yhat_lower, yhat_upper) -> tuple:
-    lo = round((yhat + yhat_lower) / 2 / 2000)
-    hi = round((yhat_lower + yhat_upper) / 2 / 2000)
+    lo, hi = _rice_lo_hi(yhat, yhat_lower, yhat_upper)
     morning = _morning_rice_logic(lo)
     add_lo = max(lo - morning, 0)
     add_hi = max(hi - morning, 0)
@@ -659,7 +674,8 @@ def _rice_summary(yhat, yhat_lower, yhat_upper) -> tuple:
         add_str = f"{add_lo}合"
     else:
         add_str = f"{add_lo}合〜{add_hi}合"
-    return morning, add_str
+    packs = chazuke_servings_from_sales(yhat)  # 茶漬け=パック消費見込み(食)
+    return morning, add_str, packs
 
 def _weather_for(target_date) -> dict:
     """full_weather から指定日の天候情報を取得。なければ空dict。"""
@@ -707,7 +723,7 @@ def _day_summary_text(row_data) -> str:
     yhat_lower = row_data.get("yhat_lower", yhat)
     yhat_upper = row_data.get("yhat_upper", yhat)
     level = _sales_level(yhat)
-    morning, add_str = _rice_summary(yhat, yhat_lower, yhat_upper)
+    morning, add_str, packs = _rice_summary(yhat, yhat_lower, yhat_upper)
 
     # 曜日・祝日のリード文
     if is_holiday:
@@ -748,7 +764,7 @@ def _day_summary_text(row_data) -> str:
     return (
         f"**{date_label}{tag_str}** ─ {level}です。{weather_str}\n\n"
         f"売上目安 **¥{yhat:,.0f}**（¥{yhat_lower:,.0f}〜¥{yhat_upper:,.0f}）\n\n"
-        f"炊飯：朝イチ **{morning}合**　追加 **{add_str}**"
+        f"炊飯：朝イチ **{morning}合**　追加 **{add_str}**　茶漬けパック **約{packs:.0f}個**"
         f"{advice_str}"
     )
 
@@ -985,11 +1001,10 @@ def _build_2wk_row(r, is_closed_series):
             "date_str": date_str, "dow": dow_ja,
             "weather": weather_label, "temp": temp_str, "temp_hot": temp_hot,
             "sales": "休業日", "lower": "―", "upper": "―",
-            "est": "―", "morning": "―", "add": "―",
+            "est": "―", "morning": "―", "add": "―", "packs": "―",
             "is_closed": True,
         }
-    lo = round((r["yhat"] + r["yhat_lower"]) / 2 / 2000)
-    hi = round((r["yhat_lower"] + r["yhat_upper"]) / 2 / 2000)
+    lo, hi = _rice_lo_hi(r["yhat"], r["yhat_lower"], r["yhat_upper"])
     est = f"{lo}合" if lo >= hi else f"{lo}合〜{hi}合"
     morning = _morning_rice_2wk(lo)
     add_lo = max(lo - morning, 0)
@@ -1000,6 +1015,7 @@ def _build_2wk_row(r, is_closed_series):
         add_str = f"{add_lo}合"
     else:
         add_str = f"{add_lo}合〜{add_hi}合"
+    packs = chazuke_servings_from_sales(r["yhat"])
     return {
         "date_str": date_str, "dow": dow_ja,
         "weather": weather_label, "temp": temp_str, "temp_hot": temp_hot,
@@ -1007,6 +1023,7 @@ def _build_2wk_row(r, is_closed_series):
         "lower": f"¥{r['yhat_lower']:,.0f}",
         "upper": f"¥{r['yhat_upper']:,.0f}",
         "est": est, "morning": f"{morning}合", "add": add_str,
+        "packs": f"{packs:.0f}個",
         "is_closed": False,
     }
 
@@ -1030,6 +1047,7 @@ if len(_2wk_df) > 0:
         "<th style='font-size:1.2em'>推定炊飯量</th>"
         "<th style='font-size:1.2em'>朝イチ</th>"
         "<th style='font-size:1.2em'>追加</th>"
+        "<th>茶漬け<br>パック</th>"
         "</tr></thead>"
     )
     _body_rows = []
@@ -1055,6 +1073,7 @@ if len(_2wk_df) > 0:
             f"<td style='{r_style}'>{rw['est']}</td>"
             f"<td style='{r_style}'>{rw['morning']}</td>"
             f"<td style='{r_style}'>{rw['add']}</td>"
+            f"<td style='color:#2980b9;text-align:center'>{rw['packs']}</td>"
             f"</tr>"
         )
     _html_table = (
@@ -1303,9 +1322,8 @@ with tab1:
         def _rice_cols(r):
             closed = is_closed_col[r.name] == 1
             if closed:
-                return pd.Series({"推定炊飯量": "―", "朝イチの炊飯量": "―", "追加の炊飯量": "―"})
-            lo = round((r["yhat"] + r["yhat_lower"]) / 2 / 2000)
-            hi = round((r["yhat_lower"] + r["yhat_upper"]) / 2 / 2000)
+                return pd.Series({"推定炊飯量": "―", "朝イチの炊飯量": "―", "追加の炊飯量": "―", "茶漬けパック": "―"})
+            lo, hi = _rice_lo_hi(r["yhat"], r["yhat_lower"], r["yhat_upper"])
             est = f"{lo}合" if lo >= hi else f"{lo}合〜{hi}合"
             morning = _morning_rice(lo)
             add_lo = max(lo - morning, 0)
@@ -1316,10 +1334,11 @@ with tab1:
                 add_str = f"{add_lo}合"
             else:
                 add_str = f"{add_lo}合〜{add_hi}合"
-            return pd.Series({"推定炊飯量": est, "朝イチの炊飯量": f"{morning}合", "追加の炊飯量": add_str})
+            packs = chazuke_servings_from_sales(r["yhat"])
+            return pd.Series({"推定炊飯量": est, "朝イチの炊飯量": f"{morning}合", "追加の炊飯量": add_str, "茶漬けパック": f"{packs:.0f}個"})
 
-        display_df[["推定炊飯量", "朝イチの炊飯量", "追加の炊飯量"]] = display_df.apply(_rice_cols, axis=1)
-        display_df = display_df[["日付", "曜日", "予測売上", "下限", "上限", "推定炊飯量", "朝イチの炊飯量", "追加の炊飯量"]]
+        display_df[["推定炊飯量", "朝イチの炊飯量", "追加の炊飯量", "茶漬けパック"]] = display_df.apply(_rice_cols, axis=1)
+        display_df = display_df[["日付", "曜日", "予測売上", "下限", "上限", "推定炊飯量", "朝イチの炊飯量", "追加の炊飯量", "茶漬けパック"]]
         st.dataframe(display_df.set_index("日付"), use_container_width=True)
 
 
