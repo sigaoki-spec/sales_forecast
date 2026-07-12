@@ -960,6 +960,18 @@ st.subheader("📆 直近2週間の予測・炊飯計画")
 def _morning_rice_2wk(lo: int) -> int:
     return _morning_rice_logic(lo)
 
+_sales_by_date_2wk = dict(zip(sales_df["ds"].dt.date, sales_df["y"]))
+
+def _last_year_same_dow(target_date) -> tuple:
+    """364日前（=52週前・同曜日）の実績売上。(表示文字列, 参照日) を返す。"""
+    ly = target_date - timedelta(days=364)
+    v = _sales_by_date_2wk.get(ly)
+    if v is None:
+        return "―", ly
+    if v == 0:
+        return "休業", ly
+    return f"¥{v:,.0f}", ly
+
 def _build_2wk_row(r, is_closed_series):
     closed = is_closed_series[r.name] == 1
     dow_map_2wk = {"Monday": "月", "Tuesday": "火", "Wednesday": "水", "Thursday": "木",
@@ -967,6 +979,7 @@ def _build_2wk_row(r, is_closed_series):
     date_str = r["ds"].strftime("%m/%d")
     dow_str = r["ds"].day_name()
     dow_ja = dow_map_2wk.get(dow_str, dow_str)
+    ly_sales, ly_date = _last_year_same_dow(r["ds"].date())
 
     # 天候・気温
     w = _weather_for(r["ds"].date())
@@ -1000,6 +1013,7 @@ def _build_2wk_row(r, is_closed_series):
         return {
             "date_str": date_str, "dow": dow_ja,
             "weather": weather_label, "temp": temp_str, "temp_hot": temp_hot,
+            "ly_sales": ly_sales, "ly_date": ly_date,
             "sales": "休業日", "lower": "―", "upper": "―",
             "est": "―", "morning": "―", "add": "―", "packs": "―",
             "is_closed": True,
@@ -1019,6 +1033,7 @@ def _build_2wk_row(r, is_closed_series):
     return {
         "date_str": date_str, "dow": dow_ja,
         "weather": weather_label, "temp": temp_str, "temp_hot": temp_hot,
+        "ly_sales": ly_sales, "ly_date": ly_date,
         "sales": f"¥{r['yhat']:,.0f}",
         "lower": f"¥{r['yhat_lower']:,.0f}",
         "upper": f"¥{r['yhat_upper']:,.0f}",
@@ -1043,6 +1058,7 @@ if len(_2wk_df) > 0:
         "<thead><tr>"
         "<th>日付</th><th>曜日</th>"
         "<th>天候</th><th>最高気温</th>"
+        "<th>昨年同曜日<br>売上</th>"
         "<th>予測売上</th><th>下限</th><th>上限</th>"
         "<th style='font-size:1.2em'>推定炊飯量</th>"
         "<th style='font-size:1.2em'>朝イチ</th>"
@@ -1067,6 +1083,7 @@ if len(_2wk_df) > 0:
             f"<td style='color:{dow_color};font-weight:bold'>{rw['dow']}</td>"
             f"<td style='text-align:center'>{rw['weather']}</td>"
             f"<td style='{temp_style}'>{rw['temp']}</td>"
+            f"<td style='color:#555' title='{rw['ly_date'].strftime('%Y/%m/%d')}の実績'>{rw['ly_sales']}</td>"
             f"<td>{rw['sales']}</td>"
             f"<td style='color:#555'>{rw['lower']}</td>"
             f"<td style='color:#555'>{rw['upper']}</td>"
