@@ -649,22 +649,23 @@ def _morning_rice_logic(lo: int) -> int:
     else:
         return 16
 
-def _go_from_sales(sales_yen: float) -> float:
-    """売上→適正炊飯量(合・小数)。ご飯もの実需＋茶漬けパック補充分（6月実績キャリブレーション）"""
+def _go_from_sales(sales_yen: float, month: int = None) -> float:
+    """売上→適正炊飯量(合・小数)。ご飯もの実需＋茶漬けパック補充分。
+    month で季節性を反映（月別キャリブレーション: 6月/7月実績、未知月は平均）"""
     return optimal_cook_go(
-        fresh_go_demand_from_sales(sales_yen),
-        chazuke_servings_from_sales(sales_yen),
+        fresh_go_demand_from_sales(sales_yen, month),
+        chazuke_servings_from_sales(sales_yen, month),
         round_up=False,
     )
 
-def _rice_lo_hi(yhat, yhat_lower, yhat_upper) -> tuple:
+def _rice_lo_hi(yhat, yhat_lower, yhat_upper, month: int = None) -> tuple:
     """予測売上の幅から炊飯量の下限・上限(合)を推定"""
-    lo = round(_go_from_sales((yhat + yhat_lower) / 2))
-    hi = round(_go_from_sales((yhat_lower + yhat_upper) / 2))
+    lo = round(_go_from_sales((yhat + yhat_lower) / 2, month))
+    hi = round(_go_from_sales((yhat_lower + yhat_upper) / 2, month))
     return lo, hi
 
-def _rice_summary(yhat, yhat_lower, yhat_upper) -> tuple:
-    lo, hi = _rice_lo_hi(yhat, yhat_lower, yhat_upper)
+def _rice_summary(yhat, yhat_lower, yhat_upper, month: int = None) -> tuple:
+    lo, hi = _rice_lo_hi(yhat, yhat_lower, yhat_upper, month)
     morning = _morning_rice_logic(lo)
     add_lo = max(lo - morning, 0)
     add_hi = max(hi - morning, 0)
@@ -674,7 +675,7 @@ def _rice_summary(yhat, yhat_lower, yhat_upper) -> tuple:
         add_str = f"{add_lo}合"
     else:
         add_str = f"{add_lo}合〜{add_hi}合"
-    packs = chazuke_servings_from_sales(yhat)  # 茶漬け=パック消費見込み(食)
+    packs = chazuke_servings_from_sales(yhat, month)  # 茶漬け=パック消費見込み(食)
     return morning, add_str, packs
 
 def _weather_for(target_date) -> dict:
@@ -723,7 +724,7 @@ def _day_summary_text(row_data) -> str:
     yhat_lower = row_data.get("yhat_lower", yhat)
     yhat_upper = row_data.get("yhat_upper", yhat)
     level = _sales_level(yhat)
-    morning, add_str, packs = _rice_summary(yhat, yhat_lower, yhat_upper)
+    morning, add_str, packs = _rice_summary(yhat, yhat_lower, yhat_upper, ds.month)
 
     # 曜日・祝日のリード文
     if is_holiday:
@@ -1018,7 +1019,7 @@ def _build_2wk_row(r, is_closed_series):
             "est": "―", "morning": "―", "add": "―", "packs": "―",
             "is_closed": True,
         }
-    lo, hi = _rice_lo_hi(r["yhat"], r["yhat_lower"], r["yhat_upper"])
+    lo, hi = _rice_lo_hi(r["yhat"], r["yhat_lower"], r["yhat_upper"], r["ds"].month)
     est = f"{lo}合" if lo >= hi else f"{lo}合〜{hi}合"
     morning = _morning_rice_2wk(lo)
     add_lo = max(lo - morning, 0)
@@ -1029,7 +1030,7 @@ def _build_2wk_row(r, is_closed_series):
         add_str = f"{add_lo}合"
     else:
         add_str = f"{add_lo}合〜{add_hi}合"
-    packs = chazuke_servings_from_sales(r["yhat"])
+    packs = chazuke_servings_from_sales(r["yhat"], r["ds"].month)
     return {
         "date_str": date_str, "dow": dow_ja,
         "weather": weather_label, "temp": temp_str, "temp_hot": temp_hot,
@@ -1340,7 +1341,7 @@ with tab1:
             closed = is_closed_col[r.name] == 1
             if closed:
                 return pd.Series({"推定炊飯量": "―", "朝イチの炊飯量": "―", "追加の炊飯量": "―", "茶漬けパック使用": "―"})
-            lo, hi = _rice_lo_hi(r["yhat"], r["yhat_lower"], r["yhat_upper"])
+            lo, hi = _rice_lo_hi(r["yhat"], r["yhat_lower"], r["yhat_upper"], r["ds"].month)
             est = f"{lo}合" if lo >= hi else f"{lo}合〜{hi}合"
             morning = _morning_rice(lo)
             add_lo = max(lo - morning, 0)
@@ -1351,7 +1352,7 @@ with tab1:
                 add_str = f"{add_lo}合"
             else:
                 add_str = f"{add_lo}合〜{add_hi}合"
-            packs = chazuke_servings_from_sales(r["yhat"])
+            packs = chazuke_servings_from_sales(r["yhat"], r["ds"].month)
             return pd.Series({"推定炊飯量": est, "朝イチの炊飯量": f"{morning}合", "追加の炊飯量": add_str, "茶漬けパック使用": f"{packs:.0f}個"})
 
         display_df[["推定炊飯量", "朝イチの炊飯量", "追加の炊飯量", "茶漬けパック使用"]] = display_df.apply(_rice_cols, axis=1)

@@ -19,7 +19,7 @@ Kichi ご飯・青パック運用ロジック（Claude Code 引き継ぎ用モ�
 
 すべて標準ライブラリのみ。外部依存なし。
 （原本: ~/Claude/Projects/Kichi 経営/kichi_rice_logic.py。仕様は同フォルダの
-　炊飯量ロジック_引き継ぎ仕様書.md を参照。定数は月次で再キャリブレーションする）
+　炊飯量ロジック_引き継ぎ仕様書.md を参照。月別定数は月次で再キャリブレーションする）
 """
 
 from __future__ import annotations
@@ -39,11 +39,38 @@ CHA_SHARE = 0.0995    # 茶漬けが商品別売上に占める割合(6月実績
 CHA_PRICE = 1055      # 茶漬け 1 食の平均単価(円)
 WEEKEND_RATIO = 2.5   # 土日の茶漬け出数 / 平日の茶漬け出数
 
-# 売上 1 円あたりの「ご飯もの実需」グラム
-#   6月実績から算出: (ΣK*GO_G - ΣL*PACK_G) / Σ売上
-#     = (349合*330 - 120個*150) / 642,508円 = 0.15124 g/円
-#   ※ ご飯もの実需 = 当日炊いた量のうちパック化せずに客へ出た分
-FRESH_G_PER_YEN = 0.15124
+# =====================================================================
+# ★季節性パラメータ（月別キャリブレーション）★
+#   重要: 茶漬けの売上構成比は季節で大きく動く（夏に急増）。
+#   6月と7月で構成比がほぼ倍違う（9.95% → 17.9%）。月次で更新すること。
+#   実績が増えたら各 dict に月を追加する。将来は「最高気温」連動が望ましい。
+# =====================================================================
+# 茶漬けの売上構成比（対 商品別売上）
+MONTHLY_CHA_SHARE = {6: 0.0995, 7: 0.179}
+# 茶漬けの平均単価(円)
+MONTHLY_CHA_PRICE = {6: 1055, 7: 1065}
+# 売上1円あたりの「ご飯もの実需」グラム = (ΣK*GO_G - ΣL*PACK_G)/Σ売上
+#   6月: (349*330-120*150)/642,508 = 0.15124
+#   7月: (535*330-291*150)/1,211,237 = 0.10973  ← 夏は非ご飯商品(冷/ジェラート)比率↑で低下
+MONTHLY_FRESH_G_PER_YEN = {6: 0.15124, 7: 0.10973}
+
+# データが無い月に使うフォールバック（既知月の単純平均）
+DEFAULT_CHA_SHARE = sum(MONTHLY_CHA_SHARE.values()) / len(MONTHLY_CHA_SHARE)
+DEFAULT_CHA_PRICE = sum(MONTHLY_CHA_PRICE.values()) / len(MONTHLY_CHA_PRICE)
+DEFAULT_FRESH_G_PER_YEN = sum(MONTHLY_FRESH_G_PER_YEN.values()) / len(MONTHLY_FRESH_G_PER_YEN)
+
+
+def get_cha_share(month: int | None) -> float:
+    """月の茶漬け構成比。未知月はフォールバック。"""
+    return MONTHLY_CHA_SHARE.get(month, DEFAULT_CHA_SHARE)
+
+
+def get_cha_price(month: int | None) -> float:
+    return MONTHLY_CHA_PRICE.get(month, DEFAULT_CHA_PRICE)
+
+
+def get_fresh_ratio(month: int | None) -> float:
+    return MONTHLY_FRESH_G_PER_YEN.get(month, DEFAULT_FRESH_G_PER_YEN)
 
 
 def is_weekend(weekday: str) -> bool:
@@ -54,13 +81,14 @@ def is_weekend(weekday: str) -> bool:
 # =====================================================================
 # 1. 売上 → 茶漬け食数
 # =====================================================================
-def chazuke_servings_from_sales(sales_yen: float) -> float:
+def chazuke_servings_from_sales(sales_yen: float, month: int | None = None) -> float:
     """その日(or 期間)の売上金額から茶漬け食数を推定する。
 
-    茶漬け売上 = 売上 * CHA_SHARE、それを平均単価で割る。
+    茶漬け売上 = 売上 * 構成比(月別)、それを平均単価(月別)で割る。
+    month を渡すと季節性を反映する（未指定なら既知月の平均でフォールバック）。
     返り値は食数(= 必要パック数)。小数のまま返すので、合計してから丸めると誤差が小さい。
     """
-    return sales_yen * CHA_SHARE / CHA_PRICE
+    return sales_yen * get_cha_share(month) / get_cha_price(month)
 
 
 def chazuke_daily_rates(total_servings: float, weekday_days: int,
@@ -77,9 +105,10 @@ def chazuke_daily_rates(total_servings: float, weekday_days: int,
 # =====================================================================
 # 2. 売上 → ご飯もの実需(合) → 適正炊飯量(合)
 # =====================================================================
-def fresh_go_demand_from_sales(sales_yen: float) -> float:
-    """売上金額から『ご飯もの実需(合)』を推定する(パックに回さず客へ出る分)。"""
-    return sales_yen * FRESH_G_PER_YEN / GO_G
+def fresh_go_demand_from_sales(sales_yen: float, month: int | None = None) -> float:
+    """売上金額から『ご飯もの実需(合)』を推定する(パックに回さず客へ出る分)。
+    month で季節性(夏は1円あたりのご飯量が減る)を反映。"""
+    return sales_yen * get_fresh_ratio(month) / GO_G
 
 
 def optimal_cook_go(fresh_go: float, chazuke_servings: float,
@@ -209,9 +238,10 @@ class DailyPlan:
 def plan_day_from_sales(day: date, weekday: str, predicted_sales: float) -> DailyPlan:
     """売上予測 1 日分から、推奨炊飯量・茶漬け食数・パック消費を返す。
     予測プログラム側で日次予測を回し、この関数に渡すのが基本の統合パターン。
+    茶漬け構成比・実需比率は day.month から季節性を自動反映する。
     """
-    cha = chazuke_servings_from_sales(predicted_sales)
-    fresh = fresh_go_demand_from_sales(predicted_sales)
+    cha = chazuke_servings_from_sales(predicted_sales, day.month)
+    fresh = fresh_go_demand_from_sales(predicted_sales, day.month)
     cook = optimal_cook_go(fresh, cha, round_up=True)
     return DailyPlan(
         day=day, weekday=weekday, predicted_sales=predicted_sales,
