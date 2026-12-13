@@ -652,20 +652,14 @@ if _status_parts:
 
 # ─── 表示期間の切り替え（期 / 暦年）────────────────────────────────
 # 漆原商店の会計年度は 11月〜10月（例: 2027年10月期 = 2026/11〜2027/10）
+# ボタン自体は「直近2週間の予測・炊飯計画」の表の下に描画する。
+# 値はページ上部の計算にも必要なので、ここでは session_state から先に読む。
 _fiscal_ready = prev_year_df is not None
 _fy_opt = f"🗓️ 期表示（{forecast_year - 1}年11月〜{forecast_year}年10月）"
 _cy_opt = f"📅 暦年表示（{forecast_year}年1〜12月）"
-try:
-    _view_choice = st.segmented_control(
-        "表示期間", [_fy_opt, _cy_opt], default=_fy_opt,
-        label_visibility="collapsed",
-    )
-except Exception:
-    _view_choice = st.radio(
-        "表示期間", [_fy_opt, _cy_opt], horizontal=True,
-        label_visibility="collapsed",
-    )
-fiscal_mode = (_view_choice != _cy_opt)  # 未選択(None)時も期表示を既定にする
+if st.session_state.get("period_view_mode") not in (_fy_opt, _cy_opt):
+    st.session_state["period_view_mode"] = _fy_opt  # 初回・対象年変更時は期表示
+fiscal_mode = (st.session_state["period_view_mode"] != _cy_opt)
 
 if fiscal_mode and not _fiscal_ready:
     st.info("期表示（11月〜10月）には再計算が必要です。左の「🔮 予測を実行」を一度押してください。それまでは暦年表示でお見せします。")
@@ -1205,6 +1199,19 @@ elif _is_future_view:
     st.info(f"表示期間（{view_label}）に本日が含まれないため、直近2週間の表は表示されません（月次の計画ビューをご利用ください）。")
 else:
     st.info("直近2週間のデータが見つかりません（予測年を確認してください）。")
+
+# ─── 表示期間の切り替えボタン（期 / 暦年）──────────────────────────
+st.caption("表示期間（グラフ・月次サマリーに反映）")
+try:
+    st.segmented_control(
+        "表示期間", [_fy_opt, _cy_opt],
+        key="period_view_mode", label_visibility="collapsed",
+    )
+except Exception:
+    st.radio(
+        "表示期間", [_fy_opt, _cy_opt], horizontal=True,
+        key="period_view_mode", label_visibility="collapsed",
+    )
 
 st.markdown("---")
 
