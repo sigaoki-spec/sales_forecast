@@ -72,7 +72,12 @@ st.sidebar.markdown("---")
 
 # ③ 予測設定
 st.sidebar.subheader("📅 予測設定")
-forecast_year = st.sidebar.number_input("予測対象年", value=date.today().year, min_value=2024, max_value=2030)
+# 11月以降は「翌年10月期」に入っているので、デフォルトの対象年を翌年にする
+_default_fy = date.today().year + 1 if date.today().month >= 11 else date.today().year
+forecast_year = st.sidebar.number_input(
+    "予測対象年", value=_default_fy, min_value=2024, max_value=2030,
+    help="期表示では「前年11月〜対象年10月」を1期として表示します（漆原商店の会計年度）",
+)
 base_year = forecast_year - 1
 
 st.sidebar.markdown("---")
@@ -217,11 +222,17 @@ if _write_clicked:
         st.sidebar.warning("先に「予測を実行」を押してください。")
     else:
         _fc = st.session_state["forecast_cache"]
+        # 期（前年11月〜）をまたぐ運用のため、前年分の予測があれば結合して書き込む
+        _write_df = _fc["forecast_year_df"]
+        if _fc.get("prev_year_df") is not None:
+            _write_df = pd.concat(
+                [_fc["prev_year_df"], _write_df], ignore_index=True
+            ).drop_duplicates(subset=["ds"]).sort_values("ds")
         try:
             result = write_forecast_to_sheets(
                 spreadsheet_id=spreadsheet_id,
                 credentials_path=cred_path,
-                forecast_df=_fc["forecast_year_df"],
+                forecast_df=_write_df,
                 sheet_name=sheet_name or None,
                 date_row=date_row_idx,
                 target_row=23,
@@ -275,7 +286,7 @@ with _title_col:
         st.image(_logo_path, width=90)
 with _text_col:
     st.markdown("<h1 style='margin-bottom:0'>Kichi<span style='font-size:0.55em;vertical-align:middle'>くん</span></h1>", unsafe_allow_html=True)
-    st.caption(f"曜日・祝日・天候・気温を加味した日次売上予測 | 予測対象: {forecast_year}年")
+    st.caption(f"曜日・祝日・天候・気温を加味した日次売上予測 | 予測対象: {forecast_year}年10月期（{forecast_year - 1}/11〜{forecast_year}/10）")
 with _btn_col:
     run_button_circle = st.button("予測を\n実行", key="run_circle", type="primary")
 
@@ -301,6 +312,8 @@ if not run_button:
     _c = st.session_state["forecast_cache"]
     forecast_year_df        = _c["forecast_year_df"]
     initial_forecast_df     = _c.get("initial_forecast_df", forecast_year_df)
+    prev_year_df            = _c.get("prev_year_df")
+    prev_initial_df         = _c.get("prev_initial_df")
     comparison_df           = _c["comparison_df"]
     has_actual              = _c["has_actual"]
     actual_in_forecast_year = _c["actual_in_forecast_year"]
@@ -471,100 +484,122 @@ else:
         }
         forecast = apply_closed_days(forecast, closed_info_for_forecast)
 
-        forecast_year_df = forecast[forecast["ds"].dt.year == forecast_year].copy()
+        def _build_adjusted_year(fy: int):
+            """1年分（1〜12月）の予測に月次・曜日・お盆・下限補正を適用して返す。
+            返り値: (表示用df, 当初予測df, 補正ログ)。
+            期表示（前年11月〜対象年10月）のため前年に対しても呼ばれる。"""
+            notes = []
+            ydf = forecast[forecast["ds"].dt.year == fy].copy()
 
-        # Prophetが学習データに含まれない定休日等を補完：全365日を確保する
-        all_year_dates = pd.DataFrame({
-            "ds": pd.date_range(start=f"{forecast_year}-01-01", end=f"{forecast_year}-12-31", freq="D")
-        })
-        forecast_year_df = all_year_dates.merge(forecast_year_df, on="ds", how="left")
-        forecast_year_df["is_closed"] = forecast_year_df["is_closed"].fillna(1).astype(int)
-        for col in ["yhat", "yhat_lower", "yhat_upper"]:
-            forecast_year_df[col] = forecast_year_df[col].fillna(0)
+            # Prophetが学習データに含まれない定休日等を補完：全365日を確保する
+            all_year_dates = pd.DataFrame({
+                "ds": pd.date_range(start=f"{fy}-01-01", end=f"{fy}-12-31", freq="D")
+            })
+            ydf = all_year_dates.merge(ydf, on="ds", how="left")
+            ydf["is_closed"] = ydf["is_closed"].fillna(1).astype(int)
+            for col in ["yhat", "yhat_lower", "yhat_upper"]:
+                ydf[col] = ydf[col].fillna(0)
 
-        # 祝日フラグは全365日が揃ってから付与（補完行の祝日数え漏れを防ぐ）
-        forecast_year_df = add_holiday_features(forecast_year_df)
+            # 祝日フラグは全365日が揃ってから付与（補完行の祝日数え漏れを防ぐ）
+            ydf = add_holiday_features(ydf)
 
-        # 今年の実績データを月次補正に反映（本日以前のみ。将来入力済みデータを除外）
-        actual_2026 = sales_df[
-            (sales_df["ds"].dt.year == forecast_year) &
-            (sales_df["y"] > 0) &
-            (sales_df["ds"].dt.date < today_date)
-        ].copy()
-        current_month_num = date.today().month if date.today().year == forecast_year else 0
-
-        # ── 当初予測（比較タブ専用）: 実績で上書きしない純粋なモデル予測 ──
-        original_targets = {
-            m: manual_monthly_avg.get(m, 35000) * (1 + growth_rate)
-            for m in range(1, 13)
-        }
-        initial_forecast_df = adjust_by_manual_monthly_avg(
-            forecast_year_df.copy(), original_targets, growth_rate=0.0
-        )
-        initial_forecast_df, _, _ = apply_weekday_weekend_correction(
-            initial_forecast_df, sales_df, holidays_df, forecast_year
-        )
-        if obon_multiplier > 1.0:
-            initial_forecast_df = apply_obon_boost(initial_forecast_df, obon_multiplier=obon_multiplier)
-        initial_forecast_df = apply_min_daily_floor(
-            initial_forecast_df,
-            min_monthly_avg=float(min_monthly_avg),
-            min_annual_avg=float(min_annual_avg),
-        )
-
-        # ── 表示用予測: 実績月は実績平均で補正（炊飯量・日次表示用） ──
-        effective_targets = {}
-        for month in range(1, 13):
-            month_actual = actual_2026[actual_2026["ds"].dt.month == month]
-            if month < current_month_num and len(month_actual) >= 15:
-                effective_targets[month] = float(month_actual["y"].mean())
-                corrected_months.append(f"{month}月")
+            # 実績データを月次補正に反映（本日以前のみ。将来入力済みデータを除外）
+            actual_y = sales_df[
+                (sales_df["ds"].dt.year == fy) &
+                (sales_df["y"] > 0) &
+                (sales_df["ds"].dt.date < today_date)
+            ].copy()
+            # 当年なら今月、過去年なら全月（13）、未来年なら補正なし（0）
+            if today_date.year == fy:
+                current_month_num = today_date.month
+            elif fy < today_date.year:
+                current_month_num = 13
             else:
-                effective_targets[month] = manual_monthly_avg.get(month, 35000) * (1 + growth_rate)
+                current_month_num = 0
 
-        forecast_year_df = adjust_by_manual_monthly_avg(
-            forecast_year_df, effective_targets, growth_rate=0.0
-        )
-
-        # 当月（部分実績）: 実績/予測の比率で残りの日を補正
-        if current_month_num > 0:
-            cur_actual = actual_2026[actual_2026["ds"].dt.month == current_month_num]
-            if len(cur_actual) >= 3:
-                pred_on_actual = forecast_year_df[
-                    forecast_year_df["ds"].isin(cur_actual["ds"].values) &
-                    (forecast_year_df["is_closed"] == 0)
-                ]
-                if len(pred_on_actual) > 0 and pred_on_actual["yhat"].mean() > 0:
-                    ratio = float(cur_actual["y"].mean()) / float(pred_on_actual["yhat"].mean())
-                    remaining_mask = (
-                        (forecast_year_df["ds"].dt.month == current_month_num) &
-                        (~forecast_year_df["ds"].isin(cur_actual["ds"].values)) &
-                        (forecast_year_df["is_closed"] == 0)
-                    )
-                    for col in ["yhat", "yhat_lower", "yhat_upper"]:
-                        if col in forecast_year_df.columns:
-                            forecast_year_df.loc[remaining_mask, col] = (
-                                forecast_year_df.loc[remaining_mask, col] * ratio
-                            ).clip(lower=0)
-                    corrected_months.append(f"{current_month_num}月（実績比率補正）")
-
-        # 土日祝 vs 平日の乖離補正（実績から自動計算・月次合計は維持）
-        forecast_year_df, wh_factor, wd_factor = apply_weekday_weekend_correction(
-            forecast_year_df, sales_df, holidays_df, forecast_year
-        )
-        if wh_factor is not None:
-            corrected_months.append(
-                f"土日祝補正 ×{wh_factor:.2f} / 平日補正 ×{wd_factor:.2f}"
+            # ── 当初予測（比較タブ専用）: 実績で上書きしない純粋なモデル予測 ──
+            original_targets = {
+                m: manual_monthly_avg.get(m, 35000) * (1 + growth_rate)
+                for m in range(1, 13)
+            }
+            init_df = adjust_by_manual_monthly_avg(
+                ydf.copy(), original_targets, growth_rate=0.0
+            )
+            init_df, _, _ = apply_weekday_weekend_correction(
+                init_df, sales_df, holidays_df, fy
+            )
+            if obon_multiplier > 1.0:
+                init_df = apply_obon_boost(init_df, obon_multiplier=obon_multiplier)
+            init_df = apply_min_daily_floor(
+                init_df,
+                min_monthly_avg=float(min_monthly_avg),
+                min_annual_avg=float(min_annual_avg),
             )
 
-        if obon_multiplier > 1.0:
-            forecast_year_df = apply_obon_boost(forecast_year_df, obon_multiplier=obon_multiplier)
+            # ── 表示用予測: 実績月は実績平均で補正（炊飯量・日次表示用） ──
+            effective_targets = {}
+            for month in range(1, 13):
+                month_actual = actual_y[actual_y["ds"].dt.month == month]
+                if month < current_month_num and len(month_actual) >= 15:
+                    effective_targets[month] = float(month_actual["y"].mean())
+                    notes.append(f"{fy}年{month}月")
+                else:
+                    effective_targets[month] = manual_monthly_avg.get(month, 35000) * (1 + growth_rate)
 
-        forecast_year_df = apply_min_daily_floor(
-            forecast_year_df,
-            min_monthly_avg=float(min_monthly_avg),
-            min_annual_avg=float(min_annual_avg),
+            ydf = adjust_by_manual_monthly_avg(
+                ydf, effective_targets, growth_rate=0.0
+            )
+
+            # 当月（部分実績）: 実績/予測の比率で残りの日を補正
+            if 1 <= current_month_num <= 12:
+                cur_actual = actual_y[actual_y["ds"].dt.month == current_month_num]
+                if len(cur_actual) >= 3:
+                    pred_on_actual = ydf[
+                        ydf["ds"].isin(cur_actual["ds"].values) &
+                        (ydf["is_closed"] == 0)
+                    ]
+                    if len(pred_on_actual) > 0 and pred_on_actual["yhat"].mean() > 0:
+                        ratio = float(cur_actual["y"].mean()) / float(pred_on_actual["yhat"].mean())
+                        remaining_mask = (
+                            (ydf["ds"].dt.month == current_month_num) &
+                            (~ydf["ds"].isin(cur_actual["ds"].values)) &
+                            (ydf["is_closed"] == 0)
+                        )
+                        for col in ["yhat", "yhat_lower", "yhat_upper"]:
+                            if col in ydf.columns:
+                                ydf.loc[remaining_mask, col] = (
+                                    ydf.loc[remaining_mask, col] * ratio
+                                ).clip(lower=0)
+                        notes.append(f"{fy}年{current_month_num}月（実績比率補正）")
+
+            # 土日祝 vs 平日の乖離補正（実績から自動計算・月次合計は維持）
+            ydf, wh_factor, wd_factor = apply_weekday_weekend_correction(
+                ydf, sales_df, holidays_df, fy
+            )
+            if wh_factor is not None and fy == forecast_year:
+                notes.append(
+                    f"土日祝補正 ×{wh_factor:.2f} / 平日補正 ×{wd_factor:.2f}"
+                )
+
+            if obon_multiplier > 1.0:
+                ydf = apply_obon_boost(ydf, obon_multiplier=obon_multiplier)
+
+            ydf = apply_min_daily_floor(
+                ydf,
+                min_monthly_avg=float(min_monthly_avg),
+                min_annual_avg=float(min_annual_avg),
+            )
+            return ydf, init_df, notes
+
+        # 対象年と前年（期表示: 前年11月〜対象年10月に必要）の2年分を作る
+        forecast_year_df, initial_forecast_df, _notes_main = _build_adjusted_year(forecast_year)
+        prev_year_df, prev_initial_df, _notes_prev = _build_adjusted_year(forecast_year - 1)
+        # 前年分のログは期表示に入る11・12月のみ残す
+        corrected_months.extend(
+            n for n in _notes_prev
+            if n.endswith("年11月") or n.endswith("年12月") or "11月（" in n or "12月（" in n
         )
+        corrected_months.extend(_notes_main)
 
     # ─── 予測 vs 実績の結合（比較用）───────────────────────────────
     actual_in_forecast_year = sales_df[
@@ -589,6 +624,8 @@ else:
     st.session_state["forecast_cache"] = {
         "forecast_year_df":        forecast_year_df,
         "initial_forecast_df":     initial_forecast_df,
+        "prev_year_df":            prev_year_df,
+        "prev_initial_df":         prev_initial_df,
         "comparison_df":           comparison_df,
         "has_actual":              has_actual,
         "actual_in_forecast_year": actual_in_forecast_year,
@@ -612,6 +649,59 @@ if _status_parts:
         + "</div>",
         unsafe_allow_html=True,
     )
+
+# ─── 表示期間の切り替え（期 / 暦年）────────────────────────────────
+# 漆原商店の会計年度は 11月〜10月（例: 2027年10月期 = 2026/11〜2027/10）
+_fiscal_ready = prev_year_df is not None
+_fy_opt = f"🗓️ 期表示（{forecast_year - 1}年11月〜{forecast_year}年10月）"
+_cy_opt = f"📅 暦年表示（{forecast_year}年1〜12月）"
+try:
+    _view_choice = st.segmented_control(
+        "表示期間", [_fy_opt, _cy_opt], default=_fy_opt,
+        label_visibility="collapsed",
+    )
+except Exception:
+    _view_choice = st.radio(
+        "表示期間", [_fy_opt, _cy_opt], horizontal=True,
+        label_visibility="collapsed",
+    )
+fiscal_mode = (_view_choice != _cy_opt)  # 未選択(None)時も期表示を既定にする
+
+if fiscal_mode and not _fiscal_ready:
+    st.info("期表示（11月〜10月）には再計算が必要です。左の「🔮 予測を実行」を一度押してください。それまでは暦年表示でお見せします。")
+    fiscal_mode = False
+
+if fiscal_mode:
+    view_start = date(forecast_year - 1, 11, 1)
+    view_end = date(forecast_year, 10, 31)
+    view_label = f"{forecast_year}年10月期（{forecast_year - 1}/11〜{forecast_year}/10）"
+    _view_prev_name = f"前期実績（{forecast_year - 2}/11〜{forecast_year - 1}/10）"
+    view_df = pd.concat([prev_year_df, forecast_year_df], ignore_index=True)
+    view_initial_df = pd.concat([prev_initial_df, initial_forecast_df], ignore_index=True)
+else:
+    view_start = date(forecast_year, 1, 1)
+    view_end = date(forecast_year, 12, 31)
+    view_label = f"{forecast_year}年"
+    _view_prev_name = f"{base_year}年実績"
+    view_df = forecast_year_df
+    view_initial_df = initial_forecast_df
+
+view_df = view_df[
+    (view_df["ds"].dt.date >= view_start) & (view_df["ds"].dt.date <= view_end)
+].sort_values("ds").reset_index(drop=True).copy()
+view_initial_df = view_initial_df[
+    (view_initial_df["ds"].dt.date >= view_start) & (view_initial_df["ds"].dt.date <= view_end)
+].sort_values("ds").reset_index(drop=True).copy()
+
+# 月キー（yyyymm）: 期をまたいでも時系列順に月を扱えるようにする
+view_df["_mkey"] = view_df["ds"].dt.year * 100 + view_df["ds"].dt.month
+view_initial_df["_mkey"] = view_initial_df["ds"].dt.year * 100 + view_initial_df["ds"].dt.month
+_view_mkeys = sorted(view_df["_mkey"].unique())
+
+def _mlabel(mkey: int) -> str:
+    """月キー→表示ラベル。期表示は「26/11」形式、暦年表示は「11月」形式。"""
+    y, m = divmod(int(mkey), 100)
+    return f"{str(y)[2:]}/{m}" if fiscal_mode else f"{m}月"
 
 # ─── 直近2週間の炊飯計画 ─────────────────────────────────────────
 st.markdown("---")
@@ -771,11 +861,12 @@ def _day_summary_text(row_data) -> str:
 
 _today_s = date.today()
 _tomorrow_s = _today_s + timedelta(days=1)
-_is_future_view = forecast_year != _today_s.year  # 予測対象が今年以外（例: 2027）
+# 表示期間に本日が含まれない場合（例: 来期・過年度の表示）は運用パネルを省略
+_is_future_view = not (view_start <= _today_s <= view_end)
 
 def _get_row(target_date):
-    mask = forecast_year_df["ds"].dt.date == target_date
-    sub = forecast_year_df[mask]
+    mask = view_df["ds"].dt.date == target_date
+    sub = view_df[mask]
     return sub.iloc[0].to_dict() if len(sub) > 0 else None
 
 # 今日・明日
@@ -784,9 +875,9 @@ _tomorrow_row = _get_row(_tomorrow_s)
 
 # 1週間（今日〜6日後）
 _wk_end = _today_s + timedelta(days=6)
-_wk_df = forecast_year_df[
-    (forecast_year_df["ds"].dt.date >= _today_s) &
-    (forecast_year_df["ds"].dt.date <= _wk_end)
+_wk_df = view_df[
+    (view_df["ds"].dt.date >= _today_s) &
+    (view_df["ds"].dt.date <= _wk_end)
 ].copy()
 _wk_open = _wk_df[_wk_df["is_closed"] == 0] if "is_closed" in _wk_df.columns else _wk_df[_wk_df["yhat"] > 0]
 _wk_closed_cnt = len(_wk_df) - len(_wk_open)
@@ -845,12 +936,12 @@ def _week_summary_text() -> str:
 
 # 今月
 _cur_month = _today_s.month
-_month_df = forecast_year_df[forecast_year_df["ds"].dt.month == _cur_month].copy()
+_month_df = view_df[view_df["ds"].dt.month == _cur_month].copy()
 _month_open = _month_df[_month_df["is_closed"] == 0] if "is_closed" in _month_df.columns else _month_df[_month_df["yhat"] > 0]
-_month_remaining_open = forecast_year_df[
-    (forecast_year_df["ds"].dt.date >= _today_s) &
-    (forecast_year_df["ds"].dt.month == _cur_month) &
-    (forecast_year_df["is_closed"] == 0 if "is_closed" in forecast_year_df.columns else forecast_year_df["yhat"] > 0)
+_month_remaining_open = view_df[
+    (view_df["ds"].dt.date >= _today_s) &
+    (view_df["ds"].dt.month == _cur_month) &
+    (view_df["is_closed"] == 0 if "is_closed" in view_df.columns else view_df["yhat"] > 0)
 ]
 
 def _month_summary_text() -> str:
@@ -923,7 +1014,10 @@ def _month_summary_text() -> str:
     else:
         busy_note = ""
 
-    _month_label = f"{forecast_year}年{_cur_month}月" if _is_future_view else f"{_cur_month}月"
+    if _is_future_view and len(_month_df) > 0:
+        _month_label = f"{_month_df['ds'].iloc[0].year}年{_cur_month}月"
+    else:
+        _month_label = f"{_cur_month}月"
     _days_label = f"営業 {remain_days}日" if _is_future_view else f"残り営業 {remain_days}日"
     lines = [
         f"**{_month_label}** の見通し（{_days_label}）",
@@ -937,7 +1031,7 @@ _col_today, _col_week, _col_month = st.columns(3)
 with _col_today:
     st.markdown("##### 📅 今日・明日")
     if _is_future_view:
-        st.info(f"予測対象が{forecast_year}年のため、今日・明日の表示はありません。")
+        st.info(f"表示期間（{view_label}）に本日が含まれないため、今日・明日の表示はありません。")
     else:
         st.markdown(_day_summary_text(_today_row))
         st.markdown("---")
@@ -946,12 +1040,15 @@ with _col_today:
 with _col_week:
     st.markdown("##### 📈 この1週間")
     if _is_future_view:
-        st.info(f"予測対象が{forecast_year}年のため、直近1週間の表示はありません。")
+        st.info(f"表示期間（{view_label}）に本日が含まれないため、直近1週間の表示はありません。")
     else:
         st.markdown(_week_summary_text())
 
 with _col_month:
-    _month_head = f"{forecast_year}年{_cur_month}月の見通し" if _is_future_view else f"{_cur_month}月の見通し"
+    if _is_future_view and len(_month_df) > 0:
+        _month_head = f"{_month_df['ds'].iloc[0].year}年{_cur_month}月の見通し"
+    else:
+        _month_head = f"{_cur_month}月の見通し"
     st.markdown(f"##### 🗓️ {_month_head}")
     st.markdown(_month_summary_text())
 
@@ -1045,9 +1142,9 @@ def _build_2wk_row(r, is_closed_series):
 
 _today_2wk = date.today()
 _end_2wk = _today_2wk + timedelta(days=13)
-_2wk_df = forecast_year_df[
-    (forecast_year_df["ds"].dt.date >= _today_2wk) &
-    (forecast_year_df["ds"].dt.date <= _end_2wk)
+_2wk_df = view_df[
+    (view_df["ds"].dt.date >= _today_2wk) &
+    (view_df["ds"].dt.date <= _end_2wk)
 ].copy().reset_index(drop=True)
 
 if len(_2wk_df) > 0:
@@ -1105,7 +1202,7 @@ if len(_2wk_df) > 0:
     )
     st.markdown(_html_table, unsafe_allow_html=True)
 elif _is_future_view:
-    st.info(f"予測対象が{forecast_year}年のため、直近2週間の表は表示されません（年間・月次の計画ビューをご利用ください）。")
+    st.info(f"表示期間（{view_label}）に本日が含まれないため、直近2週間の表は表示されません（月次の計画ビューをご利用ください）。")
 else:
     st.info("直近2週間のデータが見つかりません（予測年を確認してください）。")
 
@@ -1115,16 +1212,17 @@ st.markdown("---")
 tab1, tab2, tab3, tab4, tab5 = st.tabs(["📈 日次予測", "📅 月次サマリー", "🎯 予測 vs 実績", "🔍 要因分解", "📊 過去データ"])
 
 with tab1:
-    st.subheader(f"{forecast_year}年 日次売上予測")
+    st.subheader(f"{view_label} 日次売上予測")
 
-    # フィルター（予測実行直後は全月にリセット）
-    if run_button:
+    # フィルター（予測実行直後・表示期間切替時は全月にリセット）
+    _month_opts = ["全月"] + [_mlabel(mk) for mk in _view_mkeys]
+    if run_button or st.session_state.get("month_filter_select") not in _month_opts:
         st.session_state["month_filter_select"] = "全月"
     col1, col2, col3 = st.columns(3)
     with col1:
         month_filter = st.selectbox(
             "月を選択",
-            ["全月"] + [f"{m}月" for m in range(1, 13)],
+            _month_opts,
             key="month_filter_select",
         )
     with col2:
@@ -1132,23 +1230,25 @@ with tab1:
     with col3:
         show_range = st.checkbox("信頼区間を表示", value=True)
 
-    plot_df = forecast_year_df.copy()
-    selected_month = None
+    plot_df = view_df.copy()
+    selected_mkey = None
     if month_filter != "全月":
-        selected_month = int(month_filter.replace("月", ""))
-        plot_df = plot_df[plot_df["ds"].dt.month == selected_month]
+        selected_mkey = _view_mkeys[_month_opts.index(month_filter) - 1]
+        plot_df = plot_df[plot_df["_mkey"] == selected_mkey]
 
     fig = go.Figure()
 
     if show_actual:
         _today = date.today()
         actual_in_year = sales_df[
-            (sales_df["ds"].dt.year == forecast_year) &
+            (sales_df["ds"].dt.date >= view_start) &
+            (sales_df["ds"].dt.date <= view_end) &
             (sales_df["y"] > 0) &
             (sales_df["ds"].dt.date < _today)
         ]
-        if selected_month is not None:
-            actual_in_year = actual_in_year[actual_in_year["ds"].dt.month == selected_month]
+        if selected_mkey is not None:
+            _act_mkey = actual_in_year["ds"].dt.year * 100 + actual_in_year["ds"].dt.month
+            actual_in_year = actual_in_year[_act_mkey == selected_mkey]
         if len(actual_in_year) > 0:
             fig.add_trace(go.Scatter(
                 x=actual_in_year["ds"], y=actual_in_year["y"],
@@ -1195,12 +1295,13 @@ with tab1:
         ))
 
     # 月フィルター選択時はx軸範囲をその月に限定
-    if selected_month is not None:
+    if selected_mkey is not None:
         import calendar
-        last_day = calendar.monthrange(forecast_year, selected_month)[1]
+        _sel_y, _sel_m = divmod(int(selected_mkey), 100)
+        last_day = calendar.monthrange(_sel_y, _sel_m)[1]
         xaxis_range = [
-            f"{forecast_year}-{selected_month:02d}-01",
-            f"{forecast_year}-{selected_month:02d}-{last_day:02d}",
+            f"{_sel_y}-{_sel_m:02d}-01",
+            f"{_sel_y}-{_sel_m:02d}-{last_day:02d}",
         ]
         xaxis_cfg = dict(range=xaxis_range, type="date")
     else:
@@ -1233,13 +1334,14 @@ with tab1:
 
     # ── 月次合計グラフ（日次グラフの直下）──
     st.markdown("**月次売上合計**")
-    _open_mask_mq = (forecast_year_df["is_closed"] == 0) if "is_closed" in forecast_year_df.columns else (forecast_year_df["yhat"] > 0)
-    _mq_open = forecast_year_df[_open_mask_mq]
-    monthly_quick = _mq_open.groupby(_mq_open["ds"].dt.month)["yhat"].agg(
+    _open_mask_mq = (view_df["is_closed"] == 0) if "is_closed" in view_df.columns else (view_df["yhat"] > 0)
+    _mq_open = view_df[_open_mask_mq]
+    monthly_quick = _mq_open.groupby("_mkey")["yhat"].agg(
         合計="sum", 営業日平均="mean"
     ).reset_index()
     monthly_quick.columns = ["月", "合計", "営業日平均"]
-    x_labels = monthly_quick["月"].astype(str) + "月"
+    monthly_quick = monthly_quick.sort_values("月").reset_index(drop=True)
+    x_labels = monthly_quick["月"].map(_mlabel)
 
     fig_mq = go.Figure()
     fig_mq.add_trace(go.Bar(
@@ -1283,25 +1385,27 @@ with tab1:
 
     # KPI カード（営業日ベースで集計）
     st.markdown("---")
-    _open_mask_kpi = (forecast_year_df["is_closed"] == 0) if "is_closed" in forecast_year_df.columns else (forecast_year_df["yhat"] > 0)
-    open_forecast = forecast_year_df[_open_mask_kpi]
-    closed_forecast = forecast_year_df[~_open_mask_kpi]
+    _open_mask_kpi = (view_df["is_closed"] == 0) if "is_closed" in view_df.columns else (view_df["yhat"] > 0)
+    open_forecast = view_df[_open_mask_kpi]
+    closed_forecast = view_df[~_open_mask_kpi]
 
     annual_avg = open_forecast["yhat"].mean() if len(open_forecast) > 0 else 0
     # 月次営業日平均の最低値
     monthly_open_avg = (
-        open_forecast.groupby(open_forecast["ds"].dt.month)["yhat"].mean()
+        open_forecast.groupby("_mkey")["yhat"].mean()
     )
     min_month_avg = monthly_open_avg.min() if len(monthly_open_avg) > 0 else 0
-    min_month_label = f"{int(monthly_open_avg.idxmin())}月" if len(monthly_open_avg) > 0 else ""
+    min_month_label = _mlabel(monthly_open_avg.idxmin()) if len(monthly_open_avg) > 0 else ""
 
+    _total_label = "期 予測売上合計" if fiscal_mode else "年間予測売上合計"
+    _avg_label = "期 営業日平均" if fiscal_mode else "年間 営業日平均"
     k1, k2, k3, k4 = st.columns(4)
     with k1:
-        st.metric("年間予測売上合計", f"¥{open_forecast['yhat'].sum():,.0f}",
+        st.metric(_total_label, f"¥{open_forecast['yhat'].sum():,.0f}",
                   help=f"営業日{len(open_forecast)}日・休業日{len(closed_forecast)}日")
     with k2:
         floor_ok = "✅" if annual_avg >= min_annual_avg else "⚠️"
-        st.metric("年間 営業日平均", f"¥{annual_avg:,.0f}",
+        st.metric(_avg_label, f"¥{annual_avg:,.0f}",
                   delta=f"{floor_ok} 下限¥{min_annual_avg:,}",
                   delta_color="off")
     with k3:
@@ -1319,9 +1423,9 @@ with tab1:
         dow_map = {"Monday": "月", "Tuesday": "火", "Wednesday": "水", "Thursday": "木",
                    "Friday": "金", "Saturday": "土", "Sunday": "日"}
         _cols = ["ds", "yhat", "yhat_lower", "yhat_upper"]
-        if "is_closed" in forecast_year_df.columns:
+        if "is_closed" in view_df.columns:
             _cols.append("is_closed")
-        display_df = forecast_year_df[_cols].copy()
+        display_df = view_df[_cols].copy()
         display_df["曜日"] = display_df["ds"].dt.day_name().map(dow_map)
         display_df["日付"] = display_df["ds"].dt.strftime("%Y-%m-%d")
         is_closed_col = display_df["is_closed"] if "is_closed" in display_df.columns else (display_df["yhat"] == 0).astype(int)
@@ -1361,43 +1465,51 @@ with tab1:
 
 
 with tab2:
-    st.subheader(f"{forecast_year}年 月次サマリー")
+    st.subheader(f"{view_label} 月次サマリー")
 
-    # 休業日を除いた月次集計
-    _open_mask_tab2 = (forecast_year_df["is_closed"] == 0) if "is_closed" in forecast_year_df.columns else (forecast_year_df["yhat"] > 0)
-    open_year_df = forecast_year_df[_open_mask_tab2]
-    monthly = forecast_year_df.groupby(forecast_year_df["ds"].dt.month).agg(
+    # 休業日を除いた月次集計（月キー=yyyymm で期またぎも時系列順）
+    _open_mask_tab2 = (view_df["is_closed"] == 0) if "is_closed" in view_df.columns else (view_df["yhat"] > 0)
+    open_year_df = view_df[_open_mask_tab2]
+    monthly = view_df.groupby("_mkey").agg(
         予測売上合計=("yhat", "sum"),
         祝日数=("is_holiday", "sum"),
-        休業日数=("is_closed", "sum") if "is_closed" in forecast_year_df.columns else ("yhat", lambda x: (x == 0).sum()),
+        休業日数=("is_closed", "sum") if "is_closed" in view_df.columns else ("yhat", lambda x: (x == 0).sum()),
     ).reset_index()
-    monthly.columns = ["月", "予測売上合計", "祝日数", "休業日数"]
+    monthly.columns = ["mkey", "予測売上合計", "祝日数", "休業日数"]
+    monthly = monthly.sort_values("mkey").reset_index(drop=True)
     # 営業日平均 = 合計 ÷ (日数 - 休業日数)
-    days_in_month = forecast_year_df.groupby(forecast_year_df["ds"].dt.month).size().values
+    days_in_month = view_df.groupby("_mkey").size().sort_index().values
     monthly["営業日数"] = days_in_month - monthly["休業日数"].values
     monthly["営業日平均売上"] = (monthly["予測売上合計"] / monthly["営業日数"].replace(0, np.nan)).fillna(0)
-    monthly["月"] = monthly["月"].astype(int)
+    monthly["月"] = monthly["mkey"].map(_mlabel)
 
-    month_labels = monthly["月"].astype(str) + "月"
+    month_labels = monthly["月"]
 
-    # ── 前年実績（過去比較用）：sales_df から base_year の月次集計 ──
-    _prev_actual = sales_df[(sales_df["ds"].dt.year == base_year) & (sales_df["y"] > 0)].copy()
-    _prev_total = _prev_actual.groupby(_prev_actual["ds"].dt.month)["y"].sum().reindex(range(1, 13))
-    _prev_avg = _prev_actual.groupby(_prev_actual["ds"].dt.month)["y"].mean().reindex(range(1, 13))
-    _has_prev = len(_prev_actual) > 0
+    # ── 前年（暦年表示）/ 前期（期表示）実績：各月の1年前の実績を sales_df から集計 ──
+    _sales_open = sales_df[sales_df["y"] > 0].copy()
+    _sales_open["_mkey"] = _sales_open["ds"].dt.year * 100 + _sales_open["ds"].dt.month
+    _amon = _sales_open.groupby("_mkey")["y"].agg(["sum", "mean"])
+    _prev_keys = monthly["mkey"] - 100  # 1年前の同月
+    _prev_total = pd.Series(
+        [_amon["sum"].get(pk, float("nan")) for pk in _prev_keys], index=monthly.index
+    )
+    _prev_avg = pd.Series(
+        [_amon["mean"].get(pk, float("nan")) for pk in _prev_keys], index=monthly.index
+    )
+    _has_prev = _prev_total.notna().any()
 
     # 月の途中までしかデータがない月は「月次合計」から除外（低い棒に見えて誤解を招くため）
     # ※ 営業日平均は日割りなので部分月でもそのまま表示する
     _incomplete_months = []
-    _prev_all = sales_df[sales_df["ds"].dt.year == base_year]
-    if len(_prev_all) > 0:
-        _prev_first, _prev_last = _prev_all["ds"].min(), _prev_all["ds"].max()
-        for _m in range(1, 13):
-            _m_start = pd.Timestamp(base_year, _m, 1)
+    if len(sales_df) > 0:
+        _data_first, _data_last = sales_df["ds"].min(), sales_df["ds"].max()
+        for _i, _pk in _prev_keys.items():
+            _py, _pm = divmod(int(_pk), 100)
+            _m_start = pd.Timestamp(_py, _pm, 1)
             _m_end = _m_start + pd.offsets.MonthEnd(0)
-            if pd.notna(_prev_total[_m]) and (_m_start < _prev_first or _m_end > _prev_last):
-                _prev_total[_m] = float("nan")
-                _incomplete_months.append(_m)
+            if pd.notna(_prev_total[_i]) and (_m_start < _data_first or _m_end > _data_last):
+                _prev_total[_i] = float("nan")
+                _incomplete_months.append(f"{_py}年{_pm}月")
 
     # ── グラフ①：月次売上合計 ──
     st.markdown("**月次売上合計**")
@@ -1408,14 +1520,14 @@ with tab2:
         text=monthly["予測売上合計"].map(lambda x: f"¥{x/10000:.0f}万"),
         textposition="outside",
         marker_color="steelblue",
-        name=f"{forecast_year}年予測",
+        name="予測" if fiscal_mode else f"{forecast_year}年予測",
     ))
     if _has_prev:
         fig_monthly.add_trace(go.Bar(
             x=month_labels,
             y=_prev_total.values,
             marker_color="#cfd8dc",
-            name=f"{base_year}年実績",
+            name=_view_prev_name,
             hovertemplate="¥%{y:,.0f}<extra></extra>",
         ))
     _mtotal_max = max(monthly["予測売上合計"].max(), (_prev_total.max() if _has_prev else 0))
@@ -1429,14 +1541,14 @@ with tab2:
     )
     st.plotly_chart(fig_monthly, use_container_width=True)
     if _incomplete_months:
-        _im_str = "・".join(f"{m}月" for m in _incomplete_months)
-        st.caption(f"※ {base_year}年の {_im_str} は月の途中までの実績のため、月次合計グラフには表示していません（営業日平均には反映）")
+        _im_str = "・".join(_incomplete_months)
+        st.caption(f"※ {_im_str} は月の途中までの実績のため、月次合計グラフには表示していません（営業日平均には反映）")
 
     # 月次営業日平均をフロア適用後の値で上書き
     open_avg_by_month = (
-        open_forecast.groupby(open_forecast["ds"].dt.month)["yhat"].mean()
+        open_forecast.groupby("_mkey")["yhat"].mean()
     )
-    monthly["営業日平均売上"] = monthly["月"].map(open_avg_by_month).fillna(0)
+    monthly["営業日平均売上"] = monthly["mkey"].map(open_avg_by_month).fillna(0)
     monthly["月次下限達成"] = monthly["営業日平均売上"].apply(
         lambda x: "✅" if x >= min_monthly_avg else "⚠️ 下限未満"
     )
@@ -1454,14 +1566,14 @@ with tab2:
         text=monthly["営業日平均売上"].map(lambda x: f"¥{x:,.0f}"),
         textposition="outside",
         marker_color=bar_colors,
-        name=f"{forecast_year}年予測",
+        name="予測" if fiscal_mode else f"{forecast_year}年予測",
     ))
     if _has_prev:
         fig_avg.add_trace(go.Bar(
             x=month_labels,
             y=_prev_avg.values,
             marker_color="#cfd8dc",
-            name=f"{base_year}年実績",
+            name=_view_prev_name,
             hovertemplate="¥%{y:,.0f}<extra></extra>",
         ))
     # 月次下限ライン
@@ -1490,7 +1602,8 @@ with tab2:
     st.plotly_chart(fig_avg, use_container_width=True)
 
     # ── テーブル ──
-    monthly_display = monthly.copy()
+    monthly_display = monthly.drop(columns=["mkey"]).copy()
+    monthly_display = monthly_display[["月", "予測売上合計", "祝日数", "休業日数", "営業日数", "営業日平均売上", "月次下限達成"]]
     monthly_display["予測売上合計"] = monthly_display["予測売上合計"].map(lambda x: f"¥{x:,.0f}")
     monthly_display["営業日平均売上"] = monthly_display["営業日平均売上"].map(lambda x: f"¥{x:,.0f}")
     monthly_display["祝日数"] = monthly_display["祝日数"].astype(int)
@@ -1501,28 +1614,42 @@ with tab2:
 with tab3:
     st.subheader("🎯 予測 vs 実績 比較")
 
-    if not has_actual:
-        st.info(f"{forecast_year}年の実績データがまだありません。実績が入力されると自動で比較が表示されます。")
+    # 表示期間内の実績（本日より前のみ）と当初予測を突き合わせる
+    _act_view = sales_df[
+        (sales_df["ds"].dt.date >= view_start) &
+        (sales_df["ds"].dt.date <= view_end) &
+        (sales_df["y"] > 0) &
+        (sales_df["ds"].dt.date < date.today())
+    ].copy()
+
+    if len(_act_view) == 0:
+        st.info(f"{view_label}の実績データがまだありません。実績が入力されると自動で比較が表示されます。")
     else:
+        comparison_view = view_initial_df[["ds", "yhat", "yhat_lower", "yhat_upper", "_mkey"]].merge(
+            _act_view.rename(columns={"y": "actual"}),
+            on="ds", how="left",
+        )
+        comparison_view["error"] = comparison_view["yhat"] - comparison_view["actual"]
+        comparison_view["error_pct"] = (comparison_view["error"] / comparison_view["actual"] * 100).round(1)
+
         # 月次比較
-        monthly_cmp = comparison_df.dropna(subset=["actual"]).groupby(
-            comparison_df["ds"].dt.month
-        ).agg(
+        monthly_cmp = comparison_view.dropna(subset=["actual"]).groupby("_mkey").agg(
             予測=("yhat", "sum"),
             実績=("actual", "sum"),
         ).reset_index()
-        monthly_cmp.columns = ["月", "予測", "実績"]
+        monthly_cmp = monthly_cmp.sort_values("_mkey").reset_index(drop=True)
+        monthly_cmp["月"] = monthly_cmp["_mkey"].map(_mlabel)
         monthly_cmp["達成率"] = (monthly_cmp["実績"] / monthly_cmp["予測"] * 100).round(1)
         monthly_cmp["差分"] = monthly_cmp["実績"] - monthly_cmp["予測"]
 
         # 月次棒グラフ
         fig_cmp = go.Figure()
         fig_cmp.add_trace(go.Bar(
-            name="予測", x=monthly_cmp["月"].astype(str) + "月",
+            name="予測", x=monthly_cmp["月"],
             y=monthly_cmp["予測"], marker_color="lightsalmon",
         ))
         fig_cmp.add_trace(go.Bar(
-            name="実績", x=monthly_cmp["月"].astype(str) + "月",
+            name="実績", x=monthly_cmp["月"],
             y=monthly_cmp["実績"], marker_color="steelblue",
         ))
         fig_cmp.update_layout(
@@ -1537,7 +1664,7 @@ with tab3:
             rate = row["達成率"]
             delta_color = "normal" if rate >= 95 else "inverse"
             cols[i].metric(
-                label=f"{int(row['月'])}月",
+                label=row["月"],
                 value=f"{rate:.1f}%",
                 delta=f"¥{row['差分']:+,.0f}",
                 delta_color=delta_color,
@@ -1547,7 +1674,7 @@ with tab3:
 
         # 日次比較グラフ
         st.markdown("**日次 予測 vs 実績**")
-        daily_cmp = comparison_df.dropna(subset=["actual"]).copy()
+        daily_cmp = comparison_view.dropna(subset=["actual"]).copy()
         fig_daily = go.Figure()
         fig_daily.add_trace(go.Scatter(
             x=daily_cmp["ds"], y=daily_cmp["actual"],
@@ -1575,7 +1702,8 @@ with tab3:
 
         # 月次サマリーテーブル
         with st.expander("📋 月次比較テーブル"):
-            tbl = monthly_cmp.copy()
+            tbl = monthly_cmp.drop(columns=["_mkey"]).copy()
+            tbl = tbl[["月", "予測", "実績", "達成率", "差分"]]
             tbl["予測"] = tbl["予測"].map(lambda x: f"¥{x:,.0f}")
             tbl["実績"] = tbl["実績"].map(lambda x: f"¥{x:,.0f}")
             tbl["差分"] = tbl["差分"].map(lambda x: f"¥{x:+,.0f}")
