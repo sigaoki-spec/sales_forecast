@@ -400,7 +400,8 @@ else:
 
             historical_weather = fetch_historical_weather(lat, lon, hist_start, hist_end)
 
-            forecast_end = date(forecast_year, 12, 31)
+            # 予測データは翌期末（対象年+1の10月末）まで1年分先行して生成する
+            forecast_end = date(forecast_year + 1, 10, 31)
             forecast_weather_near = fetch_forecast_weather(lat, lon, days=16)
             near_end = forecast_weather_near["ds"].max().date()
 
@@ -434,7 +435,7 @@ else:
             historical_trends = fetch_google_trends(start_date=trends_start, end_date=trends_end)
             future_dates_trends = pd.date_range(
                 start=pd.Timestamp(trends_end),
-                end=date(forecast_year, 12, 31),
+                end=date(forecast_year + 1, 10, 31),
                 freq="D",
             )
             future_trends_df = estimate_future_trends(historical_trends, future_dates_trends)
@@ -449,7 +450,7 @@ else:
     with st.spinner("予測モデルを学習しています..."):
         try:
             feature_df = build_features(sales_df, full_weather, trends_df=full_trends)
-            holidays_df = build_prophet_holidays(through_year=forecast_year)
+            holidays_df = build_prophet_holidays(through_year=forecast_year + 1)
             model, use_logistic, _cap, _floor = train_model(
                 feature_df, holidays_df,
                 changepoint_prior_scale=changepoint_prior,
@@ -464,7 +465,8 @@ else:
     # ─── 予測実行 ───────────────────────────────────────────────────
     with st.spinner("予測を計算しています..."):
         last_training_date = feature_df["ds"].max().date()
-        periods = (date(forecast_year, 12, 31) - last_training_date).days + 1
+        # 翌期末（対象年+1の10月末）まで予測する
+        periods = (date(forecast_year + 1, 10, 31) - last_training_date).days + 1
         periods = max(periods, 1)
 
         future_df = make_future_df(
